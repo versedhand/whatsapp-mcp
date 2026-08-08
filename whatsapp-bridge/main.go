@@ -1405,7 +1405,12 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Start the server with proper timeouts
-	serverAddr := fmt.Sprintf(":%d", port)
+	// Bind LOOPBACK ONLY. This endpoint reads and sends Isaac's WhatsApp with no
+	// authentication of any kind. Bound to ":%d" it listened on every interface, and
+	// UFW on rir-desktop is inactive — verified 2026-08-08 that another tailnet host
+	// (CT 101) got HTTP 200 from /api/health. The MCP server is local; nothing off-box
+	// should ever reach this.
+	serverAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
 
 	// Create server with timeouts for stability
