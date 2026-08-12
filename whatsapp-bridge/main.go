@@ -456,7 +456,7 @@ type SendMessageRequest struct {
 }
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string) (bool, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -479,6 +479,21 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		recipientJID = types.JID{
 			User:   recipient,
 			Server: "s.whatsapp.net", // For personal chats
+		}
+	}
+
+	// Capture the chat key to STORE this message under, BEFORE the LID
+	// conversion below overwrites recipientJID.
+	//
+	// The receive path (resolveLIDChat) normalises LID chats back to the PHONE
+	// JID so both directions land in one chat entry. Store the LID here instead
+	// and a sent message files itself under a chat that holds none of the
+	// replies to it — the row would exist, and list_messages on the thread the
+	// user actually reads would still not show it. Same defect, quieter.
+	storeChatJID := recipientJID
+	if storeChatJID.Server == types.HiddenUserServer {
+		if pn, pnErr := client.Store.LIDs.GetPNForLID(context.Background(), storeChatJID); pnErr == nil && !pn.IsEmpty() {
+			storeChatJID = pn.ToNonAD()
 		}
 	}
 
@@ -507,6 +522,10 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	msg := &waProto.Message{}
+
+	// Media descriptors mirrored for the store, so a sent row looks like a
+	// received one. Declared out here because the media block is scoped.
+	var storedMediaType, storedFilename string
 
 	// Check if we have media to send
 	if mediaPath != "" {
@@ -634,15 +653,67 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 				FileLength:    &resp.FileLength,
 			}
 		}
+		switch mediaType {
+		case whatsmeow.MediaImage:
+			storedMediaType = "image"
+		case whatsmeow.MediaAudio:
+			storedMediaType = "audio"
+		case whatsmeow.MediaVideo:
+			storedMediaType = "video"
+		case whatsmeow.MediaDocument:
+			storedMediaType = "document"
+		}
+		storedFilename = mediaPath[strings.LastIndex(mediaPath, "/")+1:]
 	} else {
 		msg.Conversation = proto.String(message)
 	}
 
 	// Send message
-	_, err = client.SendMessage(context.Background(), recipientJID, msg)
+	resp, err := client.SendMessage(context.Background(), recipientJID, msg)
 
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err)
+	}
+
+	// Record what we just sent.
+	//
+	// whatsmeow does NOT echo an API-originated send back through the event
+	// handler, so handleMessage never sees it and nothing else writes this row.
+	// Without this, /api/send returns success for a message that exists nowhere
+	// in the store: an unverifiable send channel, where a silent failure and a
+	// delivered message are indistinguishable from the caller's side.
+	if messageStore != nil {
+		// Bump the chat's last-message time WITHOUT touching its name.
+		// StoreChat is INSERT OR REPLACE, so calling it here with the name we
+		// have (nothing) would wipe the contact name off the chat.
+		if _, chatErr := messageStore.db.Exec(
+			`INSERT INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)
+			 ON CONFLICT(jid) DO UPDATE SET last_message_time=excluded.last_message_time`,
+			storeChatJID.String(), storeChatJID.User, resp.Timestamp,
+		); chatErr != nil {
+			fmt.Printf("ERROR: sent message stored without chat update for %s: %v\n", storeChatJID, chatErr)
+		}
+
+		var senderUser string
+		if client.Store.ID != nil {
+			senderUser = client.Store.ID.User
+		}
+
+		if storeErr := messageStore.StoreMessage(
+			resp.ID,
+			storeChatJID.String(),
+			senderUser,
+			message,
+			resp.Timestamp,
+			true, // isFromMe
+			storedMediaType,
+			storedFilename,
+			"", nil, nil, nil, 0, // media download fields: not known for outgoing
+		); storeErr != nil {
+			// The message DID send. Report success, but make the store failure
+			// loud rather than returning a clean result that hides it.
+			fmt.Printf("ERROR: message sent to %s but NOT stored (id=%s): %v\n", recipient, resp.ID, storeErr)
+		}
 	}
 
 	return true, fmt.Sprintf("Message sent to %s", recipient)
@@ -1155,7 +1226,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		fmt.Println("Received request to send message", req.Message, req.MediaPath)
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
+		success, message := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, req.MediaPath)
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
