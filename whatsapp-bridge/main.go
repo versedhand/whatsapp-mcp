@@ -1718,6 +1718,12 @@ connectionSuccess:
 	}
 	startRESTServer(client, messageStore, port)
 
+	// Answered-ping liveness line every 30 s: whatsmeow no longer logs its own keepalives
+	// (see liveness.go), and cron-watchdog reads the journal for answered pings.
+	livenessCtx, stopLiveness := context.WithCancel(context.Background())
+	defer stopLiveness()
+	go runLivenessProbe(livenessCtx, whatsmeowPing(client), client.IsConnected, livenessInterval, logger)
+
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
 	signal.Notify(exitChan, syscall.SIGINT, syscall.SIGTERM)
