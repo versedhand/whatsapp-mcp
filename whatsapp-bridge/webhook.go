@@ -19,11 +19,15 @@ type WebhookPayload struct {
 	QuotedContent    string `json:"quotedContent,omitempty"`
 }
 
-// SendWebhook sends a message to the webhook endpoint
+// SendWebhook sends a message to the webhook endpoint named by WEBHOOK_URL.
+// Opt-in: with WEBHOOK_URL unset or empty it posts nothing. The old default
+// (http://localhost:8769/whatsapp/webhook) had no listener on any host, so every
+// inbound message logged "Error sending webhook: ... connection refused" into the
+// bridge journal (2026-11-29, arch-defect-sweep). Consumers read the message store.
 func SendWebhook(sender, content, chatJID string, isFromMe bool, quotedMessageId, quotedSender, quotedContent string) {
 	webhookURL := os.Getenv("WEBHOOK_URL")
 	if webhookURL == "" {
-		webhookURL = "http://localhost:8769/whatsapp/webhook"
+		return
 	}
 
 	payload := WebhookPayload{
