@@ -106,6 +106,13 @@ func NewMessageStore() (*MessageStore, error) {
 			PRIMARY KEY (id, chat_jid),
 			FOREIGN KEY (chat_jid) REFERENCES chats(jid)
 		);
+
+		CREATE TABLE IF NOT EXISTS read_receipts (
+			message_id TEXT,
+			chat_jid TEXT,
+			read_at TIMESTAMP,
+			PRIMARY KEY (message_id, chat_jid)
+		);
 	`)
 	if err != nil {
 		_ = db.Close()
@@ -841,6 +848,39 @@ func resolveLIDChat(client *whatsmeow.Client, chat, senderAlt, recipientAlt type
 	return chat
 }
 
+// RecordRead notes that one of our own devices read a message (INSERT OR IGNORE: first read wins).
+func (store *MessageStore) RecordRead(messageID, chatJID string, readAt time.Time) error {
+	_, err := store.db.Exec(
+		"INSERT OR IGNORE INTO read_receipts (message_id, chat_jid, read_at) VALUES (?, ?, ?)",
+		messageID, chatJID, readAt)
+	return err
+}
+
+// handleReceipt records every message id of a READ receipt that came from one of OUR devices (the phone
+// reading a chat). Receipts from other people reading our messages (IsFromMe false) are ignored.
+// The chat is stored under the same resolved phone JID handleMessage uses, and under the raw JID when
+// that differs, so a lookup works whichever form the messages table holds.
+func handleReceipt(client *whatsmeow.Client, messageStore *MessageStore, r *events.Receipt, logger waLog.Logger) {
+	if r.Type != types.ReceiptTypeRead && r.Type != types.ReceiptTypeReadSelf {
+		return
+	}
+	if !r.IsFromMe {
+		return
+	}
+	chats := []string{r.Chat.String()}
+	if resolved := resolveLIDChat(client, r.Chat, types.EmptyJID, types.EmptyJID, false); resolved.String() != chats[0] {
+		chats = append([]string{resolved.String()}, chats...)
+	}
+	for _, id := range r.MessageIDs {
+		for _, chat := range chats {
+			if err := messageStore.RecordRead(string(id), chat, r.Timestamp); err != nil {
+				logger.Warnf("Failed to record read receipt %s in %s: %v", id, chat, err)
+			}
+		}
+	}
+	logger.Infof("Read receipt (own device): %d message(s) in %s", len(r.MessageIDs), chats[0])
+}
+
 // Handle regular incoming messages with media support
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
 	// Resolve LID-based chats to phone-based JIDs so that incoming
@@ -1568,6 +1608,10 @@ func main() {
 		case *events.Message:
 			// Process regular messages
 			handleMessage(client, messageStore, v, logger)
+
+		case *events.Receipt:
+			// Read receipts from Isaac's own phone: he has seen those messages (wa-unconfirmed)
+			handleReceipt(client, messageStore, v, logger)
 
 		case *events.HistorySync:
 			// Process history sync events

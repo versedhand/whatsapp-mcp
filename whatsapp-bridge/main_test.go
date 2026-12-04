@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -398,5 +399,96 @@ func TestMigrateLegacyLIDChatsToPhoneJIDs_AggregatesByPhoneJIDDeterministically(
 	}
 	if lastMessage != "2026-03-01T11:00:00Z" {
 		t.Fatalf("expected merged last_message_time to be max source value, got %s", lastMessage)
+	}
+}
+
+// --- Read receipts from our own devices (wa-unconfirmed) ---
+
+func newReceiptStore(t *testing.T) *MessageStore {
+	ms := newTestMessageStore(t)
+	if _, err := ms.db.Exec(`CREATE TABLE read_receipts (message_id TEXT, chat_jid TEXT, read_at TIMESTAMP,
+		PRIMARY KEY (message_id, chat_jid))`); err != nil {
+		t.Fatal(err)
+	}
+	return ms
+}
+
+func readCount(ms *MessageStore, id, chat string) int {
+	var n int
+	_ = ms.db.QueryRow("SELECT COUNT(*) FROM read_receipts WHERE message_id = ? AND chat_jid = ?", id, chat).Scan(&n)
+	return n
+}
+
+func buildReceipt(chat types.JID, fromMe bool, typ types.ReceiptType, ids ...string) *events.Receipt {
+	mids := []types.MessageID{}
+	for _, id := range ids {
+		mids = append(mids, types.MessageID(id))
+	}
+	return &events.Receipt{
+		MessageSource: types.MessageSource{Chat: chat, IsFromMe: fromMe},
+		MessageIDs:    mids,
+		Timestamp:     time.Now(),
+		Type:          typ,
+	}
+}
+
+func TestHandleReceipt_OwnDeviceRead_RecordsEveryIDUnderResolvedChat(t *testing.T) {
+	ms := newReceiptStore(t)
+	client := newTestClient(&mockLIDStore{pnByLID: map[types.JID]types.JID{phoneLID: phonePN}})
+	handleReceipt(client, ms, buildReceipt(phoneLID, true, types.ReceiptTypeRead, "AC884", "AC5E3"), testLogger())
+	for _, id := range []string{"AC884", "AC5E3"} {
+		if readCount(ms, id, phonePN.String()) != 1 {
+			t.Errorf("%s not recorded under the phone JID", id)
+		}
+		if readCount(ms, id, phoneLID.String()) != 1 {
+			t.Errorf("%s not recorded under the raw LID", id)
+		}
+	}
+}
+
+func TestHandleReceipt_ReadSelfAlsoCounts(t *testing.T) {
+	ms := newReceiptStore(t)
+	handleReceipt(newTestClient(&mockLIDStore{}), ms, buildReceipt(phonePN, true, types.ReceiptTypeReadSelf, "X1"), testLogger())
+	if readCount(ms, "X1", phonePN.String()) != 1 {
+		t.Error("read-self receipt not recorded")
+	}
+}
+
+func TestHandleReceipt_OtherPeopleAndNonReadIgnored(t *testing.T) {
+	ms := newReceiptStore(t)
+	c := newTestClient(&mockLIDStore{})
+	handleReceipt(c, ms, buildReceipt(phonePN, false, types.ReceiptTypeRead, "A"), testLogger())     // someone read OUR message
+	handleReceipt(c, ms, buildReceipt(phonePN, true, types.ReceiptTypeDelivered, "B"), testLogger()) // delivery, not read
+	var n int
+	_ = ms.db.QueryRow("SELECT COUNT(*) FROM read_receipts").Scan(&n)
+	if n != 0 {
+		t.Errorf("expected no rows, got %d", n)
+	}
+}
+
+func TestRecordRead_FirstReadWinsAndIsIdempotent(t *testing.T) {
+	ms := newReceiptStore(t)
+	t1 := time.Date(2026, 12, 4, 8, 33, 0, 0, time.UTC)
+	_ = ms.RecordRead("M", "c", t1)
+	_ = ms.RecordRead("M", "c", t1.Add(time.Hour))
+	var n int
+	_ = ms.db.QueryRow("SELECT COUNT(*) FROM read_receipts").Scan(&n)
+	if n != 1 {
+		t.Errorf("want 1 row, got %d", n)
+	}
+}
+
+func TestNewMessageStore_CreatesReadReceiptsTable(t *testing.T) {
+	dir := t.TempDir()
+	old, _ := os.Getwd()
+	_ = os.Chdir(dir)
+	defer os.Chdir(old)
+	ms, err := NewMessageStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ms.db.Close()
+	if err := ms.RecordRead("m", "c", time.Now()); err != nil {
+		t.Errorf("read_receipts table missing: %v", err)
 	}
 }
