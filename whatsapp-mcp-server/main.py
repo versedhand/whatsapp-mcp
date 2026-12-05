@@ -1,5 +1,6 @@
+import os
 import signal
-import sys
+import threading
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -394,14 +395,36 @@ def create_group(name: str, participants: list[str]) -> dict[str, Any]:
 
 
 def shutdown_handler(signum, frame):
-    """Handle shutdown signals gracefully to prevent zombie processes."""
-    sys.exit(0)
+    """Handle shutdown signals: exit now.
+
+    sys.exit(0) here only raised SystemExit in the event loop; asyncio then waited for anyio's stdin
+    reader thread (blocked in a read) and the process ignored SIGTERM (orphans on rir-ops, 2026-12-05).
+    """
+    os._exit(0)
+
+
+def exit_when_stdin_closes():
+    """Exit when the client closes our stdin (ssh session gone, Claude exited).
+
+    mcp 1.6.0's stdio transport does not return after stdin EOF (its task group keeps waiting on the
+    stdout writer), so every session that ended left a python running. poll() reports POLLHUP on the
+    read end of a pipe/socket without consuming data; wait a moment so queued input is still handled.
+    """
+    import select
+    import time
+
+    poller = select.poll()
+    poller.register(0, select.POLLHUP | select.POLLERR | select.POLLNVAL)
+    poller.poll()
+    time.sleep(1)
+    os._exit(0)
 
 
 if __name__ == "__main__":
     # Register signal handlers for clean shutdown
     signal.signal(signal.SIGINT, shutdown_handler)
     signal.signal(signal.SIGTERM, shutdown_handler)
+    threading.Thread(target=exit_when_stdin_closes, daemon=True).start()
 
     # Initialize and run the server
     mcp.run(transport="stdio")
