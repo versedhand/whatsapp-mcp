@@ -1220,6 +1220,44 @@ func extractDirectPathFromURL(url string) string {
 	return "/" + pathPart
 }
 
+// revokedContentMarker replaces the text of a message we deleted for everyone.
+const revokedContentMarker = "[message deleted for everyone]"
+
+// RevokeMessageRequest is the request body for POST /api/revoke.
+type RevokeMessageRequest struct {
+	ChatJID   string `json:"chat_jid"`
+	MessageID string `json:"message_id"`
+	SenderJID string `json:"sender_jid,omitempty"` // empty = our own message
+}
+
+// RevokeMessageResponse is the response body for POST /api/revoke.
+type RevokeMessageResponse struct {
+	Success   bool      `json:"success"`
+	Message   string    `json:"message"`
+	ServerID  string    `json:"server_id,omitempty"`
+	Timestamp time.Time `json:"timestamp,omitempty"`
+}
+
+// parseRevokeRequest validates a revoke request and returns the parsed JIDs.
+// An empty sender_jid yields types.EmptyJID (revoke our own message).
+func parseRevokeRequest(req RevokeMessageRequest) (chat, sender types.JID, err error) {
+	if req.ChatJID == "" || req.MessageID == "" {
+		return chat, sender, fmt.Errorf("chat_jid and message_id are required")
+	}
+	chat, err = types.ParseJID(req.ChatJID)
+	if err != nil {
+		return chat, sender, fmt.Errorf("invalid chat_jid: %v", err)
+	}
+	sender = types.EmptyJID
+	if req.SenderJID != "" {
+		sender, err = types.ParseJID(req.SenderJID)
+		if err != nil {
+			return chat, sender, fmt.Errorf("invalid sender_jid: %v", err)
+		}
+	}
+	return chat, sender, nil
+}
+
 // Start a REST API server to expose the WhatsApp client functionality
 func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
 	// Health check endpoint
@@ -1280,6 +1318,65 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		_ = json.NewEncoder(w).Encode(SendMessageResponse{
 			Success: success,
 			Message: message,
+		})
+	})
+
+	// Handler for deleting a sent message for everyone (WhatsApp revoke)
+	http.HandleFunc("/api/revoke", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req RevokeMessageRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			return
+		}
+		chatJID, senderJID, err := parseRevokeRequest(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if !client.IsConnected() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(RevokeMessageResponse{
+				Success: false,
+				Message: "WhatsApp client is not connected. Please wait for reconnection.",
+			})
+			return
+		}
+
+		fmt.Printf("Revoke request: message_id=%s chat_jid=%s sender_jid=%s\n", req.MessageID, chatJID, senderJID)
+		resp, err := client.SendMessage(context.Background(), chatJID, client.BuildRevoke(chatJID, senderJID, req.MessageID))
+		if err != nil {
+			fmt.Printf("ERROR: revoke of %s in %s failed: %v\n", req.MessageID, chatJID, err)
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(RevokeMessageResponse{
+				Success: false,
+				Message: fmt.Sprintf("Error revoking message: %v", err),
+			})
+			return
+		}
+		fmt.Printf("Revoke sent: message_id=%s chat_jid=%s server_id=%s ts=%s\n", req.MessageID, chatJID, resp.ID, resp.Timestamp)
+
+		// Mirror the revoke locally: keep the row, blank the content.
+		if messageStore != nil {
+			if _, dbErr := messageStore.db.Exec(
+				`UPDATE messages SET content = ?, media_type = '', filename = '', url = '' WHERE id = ? AND chat_jid = ?`,
+				revokedContentMarker, req.MessageID, chatJID.String(),
+			); dbErr != nil {
+				fmt.Printf("ERROR: revoked %s but could not mark the store row: %v\n", req.MessageID, dbErr)
+			}
+		}
+
+		_ = json.NewEncoder(w).Encode(RevokeMessageResponse{
+			Success:   true,
+			Message:   fmt.Sprintf("Message %s revoked in %s", req.MessageID, chatJID),
+			ServerID:  resp.ID,
+			Timestamp: resp.Timestamp,
 		})
 	})
 

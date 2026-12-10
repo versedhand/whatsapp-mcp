@@ -492,3 +492,23 @@ func TestNewMessageStore_CreatesReadReceiptsTable(t *testing.T) {
 		t.Errorf("read_receipts table missing: %v", err)
 	}
 }
+
+func TestParseRevokeRequest(t *testing.T) {
+	chat, sender, err := parseRevokeRequest(RevokeMessageRequest{ChatJID: "639218891768@s.whatsapp.net", MessageID: "ABC"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if chat.User != "639218891768" || !sender.IsEmpty() {
+		t.Fatalf("bad parse: chat=%v sender=%v", chat, sender)
+	}
+	if _, s, err := parseRevokeRequest(RevokeMessageRequest{ChatJID: "1@g.us", MessageID: "A", SenderJID: "2@s.whatsapp.net"}); err != nil || s.User != "2" {
+		t.Fatalf("sender not parsed: %v %v", s, err)
+	}
+	for _, bad := range []RevokeMessageRequest{
+		{}, {ChatJID: "1@s.whatsapp.net"}, {MessageID: "A"},
+	} {
+		if _, _, err := parseRevokeRequest(bad); err == nil {
+			t.Errorf("expected error for %+v", bad)
+		}
+	}
+}

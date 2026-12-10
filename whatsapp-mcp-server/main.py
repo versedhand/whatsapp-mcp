@@ -9,6 +9,9 @@ from whatsapp import (
     download_media as whatsapp_download_media,
 )
 from whatsapp import (
+    revoke_message as whatsapp_revoke_message,
+)
+from whatsapp import (
     get_chat as whatsapp_get_chat,
 )
 from whatsapp import (
@@ -368,6 +371,23 @@ def download_media(message_id: str, chat_jid: str) -> dict[str, Any]:
         return {"success": True, "message": "Media downloaded successfully", "file_path": file_path}
     else:
         return {"success": False, "message": "Failed to download media"}
+
+
+@mcp.tool()
+def revoke_message(chat_jid: str, message_id: str) -> dict[str, Any]:
+    """Delete one of your own sent WhatsApp messages for everyone in the chat.
+
+    WhatsApp only allows this for roughly two days after sending.
+
+    Args:
+        chat_jid: The JID of the chat containing the message (e.g., "639218891768@s.whatsapp.net")
+        message_id: The ID of the message to delete (as shown by list_messages)
+
+    Returns:
+        A dictionary containing success status and a status message
+    """
+    success, message = whatsapp_revoke_message(chat_jid, message_id)
+    return {"success": success, "message": message}
 
 
 @mcp.tool()

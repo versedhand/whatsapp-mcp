@@ -937,3 +937,28 @@ def download_media(message_id: str, chat_jid: str) -> str | None:
     except Exception as e:
         print(f"Unexpected error: {str(e)}")
         return None
+
+
+def revoke_message(chat_jid: str, message_id: str) -> tuple[bool, str]:
+    """Delete one of our own sent messages for everyone (WhatsApp revoke).
+
+    Args:
+        chat_jid: The JID of the chat containing the message
+        message_id: The ID of the message to delete
+
+    Returns:
+        A tuple (success, message)
+    """
+    try:
+        url = f"{WHATSAPP_API_BASE_URL}/revoke"
+        payload = {"chat_jid": chat_jid, "message_id": message_id}
+        response = requests.post(url, json=payload, timeout=30)
+        try:
+            result = response.json()
+        except json.JSONDecodeError:
+            return False, f"HTTP {response.status_code}: {response.text.strip()}"
+        return bool(result.get("success", False)), result.get("message", "Unknown response")
+    except requests.RequestException as e:
+        return False, f"Request error: {str(e)}"
+    except Exception as e:
+        return False, f"Unexpected error: {str(e)}"
